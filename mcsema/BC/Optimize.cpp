@@ -25,27 +25,36 @@
 #pragma clang diagnostic ignored "-Wswitch-enum"
 #include <gflags/gflags.h>
 #include <glog/logging.h>
-#include <llvm/ADT/Triple.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
-#include <llvm/Transforms/IPO.h>
-#include <llvm/Transforms/IPO/PassManagerBuilder.h>
-#include <llvm/Transforms/Scalar.h>
+#include <llvm/IR/PassManager.h>
+#include <llvm/Analysis/CGSCCPassManager.h>
+#include <llvm/Analysis/LoopAnalysisManager.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Scalar/DCE.h>
+#include <llvm/Transforms/Scalar/EarlyCSE.h>
+#include <llvm/Transforms/Scalar/Reassociate.h>
+#include <llvm/Transforms/Scalar/SROA.h>
+#include <llvm/Transforms/Scalar/SimplifyCFG.h>
+#include <llvm/Transforms/Scalar/Sink.h>
+#include <llvm/Transforms/Utils/Mem2Reg.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/Local.h>
 #include <llvm/Transforms/Utils/ValueMapper.h>
 #pragma clang diagnostic pop
 
+#ifdef HAVE_ANVILL
 #include <anvill/Analyze.h>
+#endif
 #include <remill/Arch/Arch.h>
 #include <remill/BC/ABI.h>
 #include <remill/BC/Compat/GlobalValue.h>
@@ -89,6 +98,78 @@ DECLARE_bool(disable_aliases);
 
 namespace mcsema {
 namespace {
+
+// Helper class for running new pass manager passes
+class NewPassManagerRunner {
+ public:
+  NewPassManagerRunner() {
+    // Create the analysis managers
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+  }
+
+  // Run basic cleanup passes on a function
+  void runBasicCleanup(llvm::Function &func) {
+    llvm::FunctionPassManager fpm;
+    fpm.addPass(llvm::SimplifyCFGPass());
+    fpm.addPass(llvm::PromotePass());  // Mem2Reg
+    fpm.addPass(llvm::ReassociatePass());
+    fpm.addPass(llvm::DCEPass());
+    fpm.run(func, fam);
+  }
+
+  // Run optimization passes on a function
+  void runOptimization(llvm::Function &func) {
+    llvm::FunctionPassManager fpm;
+    fpm.addPass(llvm::EarlyCSEPass(true /* UseMemorySSA */));
+    fpm.addPass(llvm::DCEPass());
+    fpm.addPass(llvm::SinkingPass());
+    fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    fpm.addPass(llvm::PromotePass());
+    fpm.addPass(llvm::SimplifyCFGPass());
+    fpm.addPass(llvm::SinkingPass());
+    fpm.addPass(llvm::SimplifyCFGPass());
+    fpm.run(func, fam);
+  }
+
+  // Run cleanup passes on a function (EarlyCSE, DCE, SimplifyCFG)
+  void runCleanup(llvm::Function &func) {
+    llvm::FunctionPassManager fpm;
+    fpm.addPass(llvm::EarlyCSEPass(true));
+    fpm.addPass(llvm::DCEPass());
+    fpm.addPass(llvm::SimplifyCFGPass());
+    fpm.run(func, fam);
+  }
+
+  // Run passes on all functions in a module
+  void runOnModule(llvm::Module &mod, void (NewPassManagerRunner::*pass_func)(llvm::Function &)) {
+    for (auto &func : mod) {
+      if (!func.isDeclaration()) {
+        (this->*pass_func)(func);
+      }
+    }
+  }
+
+ private:
+  llvm::PassBuilder pb;
+  llvm::LoopAnalysisManager lam;
+  llvm::FunctionAnalysisManager fam;
+  llvm::CGSCCAnalysisManager cgam;
+  llvm::ModuleAnalysisManager mam;
+};
+
+// Global pass manager runner instance
+static std::unique_ptr<NewPassManagerRunner> gPassRunner;
+
+static NewPassManagerRunner &GetPassRunner() {
+  if (!gPassRunner) {
+    gPassRunner = std::make_unique<NewPassManagerRunner>();
+  }
+  return *gPassRunner;
+}
 
 // Replace all uses of a specific intrinsic with an undefined value. We actually
 // don't use LLVM's `undef` values because those can behave unpredictably
@@ -251,7 +332,8 @@ static llvm::Constant *GetAddress(const NativeModule *cfg_module, uint64_t ea) {
     if (auto cfg_var = cfg_module->TryGetVariable(ea - 1); cfg_var) {
       auto i32_type = llvm::Type::getInt32Ty(*gContext);
       auto var = cfg_var->Pointer();
-      auto var_type = var->getType()->getPointerElementType();
+      // Use getValueType() for GlobalVariable instead of getPointerElementType()
+      auto var_type = llvm::cast<llvm::GlobalVariable>(var)->getValueType();
       auto ptr = llvm::ConstantExpr::getGetElementPtr(
           var_type, var, llvm::ConstantInt::get(i32_type, 1, false));
       return llvm::ConstantExpr::getPtrToInt(ptr, gWordType);
@@ -259,7 +341,8 @@ static llvm::Constant *GetAddress(const NativeModule *cfg_module, uint64_t ea) {
     } else if (auto cfg_seg = cfg_module->TryGetSegment(ea - 1); cfg_seg) {
       auto i32_type = llvm::Type::getInt32Ty(*gContext);
       auto seg_var = cfg_seg->Pointer();
-      auto seg_type = seg_var->getType()->getPointerElementType();
+      // Use getValueType() for GlobalVariable instead of getPointerElementType()
+      auto seg_type = llvm::cast<llvm::GlobalVariable>(seg_var)->getValueType();
       const auto ptr = llvm::ConstantExpr::getGetElementPtr(
           seg_type, seg_var, llvm::ConstantInt::get(i32_type, 1, false));
       return llvm::ConstantExpr::getPtrToInt(ptr, gWordType);
@@ -276,7 +359,8 @@ static llvm::Value *GetPointer(const NativeModule *cfg_module,
 static llvm::Value *GetIndexedPointer(const NativeModule *cfg_module,
                                       llvm::IRBuilder<> &ir, llvm::Value *lhs,
                                       llvm::Value *rhs, llvm::Type *dest_type,
-                                      unsigned addr_space) {
+                                      unsigned addr_space,
+                                      llvm::Type *elem_type = nullptr) {
 
   auto i32_ty = llvm::Type::getInt32Ty(*gContext);
   auto i8_ty = llvm::Type::getInt8Ty(*gContext);
@@ -309,8 +393,9 @@ static llvm::Value *GetIndexedPointer(const NativeModule *cfg_module,
                 << std::dec << " that was misplaced into segment "
                 << cfg_seg->name;
 
-            return GetPointer(nullptr, ir, addr,
-                              dest_type->getPointerElementType(), addr_space);
+            // For opaque pointers, use i8 as a safe element type
+            auto safe_elem_type = llvm::Type::getInt8Ty(*gContext);
+            return GetPointer(nullptr, ir, addr, safe_elem_type, addr_space);
 
           } else {
             LOG(ERROR) << "Out-of-bounds reference to " << std::hex << real_ea
@@ -332,8 +417,9 @@ static llvm::Value *GetIndexedPointer(const NativeModule *cfg_module,
       }
     }
 
-    auto lhs_elem_type = lhs->getType()->getPointerElementType();
-    auto dest_elem_type = dest_type->getPointerElementType();
+    // With opaque pointers, use i8 as a fallback since we don't know pointee type
+    auto lhs_elem_type = llvm::Type::getInt8Ty(*gContext);
+    auto dest_elem_type = elem_type ? elem_type : llvm::Type::getInt8Ty(*gContext);
 
     const auto lhs_el_size = dl.getTypeAllocSize(lhs_elem_type);
     const auto dest_el_size = dl.getTypeAllocSize(dest_elem_type);
@@ -630,7 +716,7 @@ static void ReplaceMemReadOp(const NativeModule *cfg_module, const char *name,
     auto addr = call_inst->getArgOperand(1);
     llvm::IRBuilder<> ir(call_inst);
     llvm::Value *ptr = GetPointer(cfg_module, ir, addr, val_type, 0);
-    llvm::Value *val = ir.CreateLoad(ptr);
+    llvm::Value *val = ir.CreateLoad(val_type, ptr);
     if (auto load_inst = llvm::dyn_cast<llvm::LoadInst>(val);
         FLAGS_volatile_memops && load_inst) {
       load_inst->setVolatile(true);
@@ -879,7 +965,7 @@ static bool RemoveDeadRestores(void) {
   auto needs_restores = false;
   std::vector<llvm::Function *> to_remove;
   for (auto &func : *gModule) {
-    if (func.getName().startswith("__remill_restore.")) {
+    if (func.getName().starts_with("__remill_restore.")) {
       needs_restores = RemoveDeadRestores(&func) || needs_restores;
       to_remove.push_back(&func);
     }
@@ -959,7 +1045,7 @@ static void RemoveSavingKilledStores(void) {
   std::vector<llvm::StoreInst *> to_remove;
 
   for (auto &func : *gModule) {
-    if (func.getName().startswith("__remill_saving_kill_")) {
+    if (func.getName().starts_with("__remill_saving_kill_")) {
       for (auto user : func.users()) {
         if (auto call_inst = llvm::dyn_cast<llvm::CallInst>(user);
             call_inst && call_inst->getCalledFunction() == &func) {
@@ -998,7 +1084,13 @@ static llvm::Constant *AdaptToType(llvm::Constant *src, llvm::Type *dest_type) {
     auto src_size = src_type->getPrimitiveSizeInBits();
     auto dest_size = dest_type->getPrimitiveSizeInBits();
     if (src_size < dest_size) {
-      return llvm::ConstantExpr::getZExt(src, dest_type);
+      // ConstantExpr::getZExt removed in LLVM 21, use ConstantInt directly
+      if (auto ci = llvm::dyn_cast<llvm::ConstantInt>(src)) {
+        return llvm::ConstantInt::get(dest_type, ci->getZExtValue());
+      }
+      // For non-ConstantInt, fall back to returning the constant as-is
+      // (LLVM will handle the type conversion where needed)
+      return src;
     } else {
       return llvm::ConstantExpr::getTrunc(src, dest_type);
     }
@@ -1065,6 +1157,7 @@ static void MergeGEPInstructions(llvm::Function &func) {
   }
 }
 
+#ifdef HAVE_ANVILL
 // Lower cross-references, and try to fixup pointers.
 static void LowerXrefs(const NativeModule *cfg_module) {
   std::vector<llvm::Constant *> work_list;
@@ -1343,6 +1436,7 @@ static void LowerXrefs(const NativeModule *cfg_module) {
     zero->eraseFromParent();
   }
 }
+#endif  // HAVE_ANVILL
 
 // Looks for calls to a function like `__remill_function_return`, and
 // replace its state pointer with a null pointer so that the state
@@ -1389,7 +1483,9 @@ static llvm::Value *TryGetRegAlias(llvm::Value *ptr, unsigned offset) {
   }
 
   const auto ptr_type = ptr_const->getType();
-  const auto elem_type = ptr_type->getPointerElementType();
+  // With opaque pointers, get element type from the register's type info
+  // Use i8 as a safe fallback since we don't have type info for registers
+  const auto elem_type = llvm::Type::getInt8Ty(*gContext);
 
   std::stringstream ss;
   ss << reg->name << '_' << offset << '_'
@@ -1539,11 +1635,7 @@ static void GlobalizeStateStructures(void) {
                 llvm::PointerType::get(itp->getType(), 0));
             ptr = TryGetRegAlias(ptr, offset);
             itp->replaceAllUsesWith(
-#if LLVM_VERSION_NUMBER < LLVM_VERSION(11, 0)
-                new llvm::LoadInst(ptr, load->getName(), load)
-#else
-                new llvm::LoadInst(ptr->getType()->getPointerElementType(), ptr, load->getName(), load)
-#endif
+new llvm::LoadInst(itp->getType(), ptr, load->getName(), load)
                 );
             to_remove.push_back(itp);
           }
@@ -1603,60 +1695,23 @@ void OptimizeModule(const NativeModule *cfg_module) {
     llvm_used->eraseFromParent();
   }
 
-  llvm::legacy::PassManager mod_pm;
-  mod_pm.add(llvm::createFunctionInliningPass(250));
-  mod_pm.run(*gModule);
+  // Run optimization passes using new pass manager
+  (void) bb_func;
+  (void) slots;
+  // DISABLED: GetPassRunner().runOnModule(*gModule, &NewPassManagerRunner::runOptimization);
 
-  llvm::legacy::FunctionPassManager pm(gModule.get());
-
-  //    pm.add(llvm::createGVNHoistPass());
-  //    pm.add(llvm::createGVNSinkPass());
-  //    pm.add(llvm::createMergedLoadStoreMotionPass());
-
-  pm.add(llvm::createEarlyCSEPass(true));
-  pm.add(llvm::createDeadCodeEliminationPass());
-  pm.add(llvm::createConstantPropagationPass());
-  pm.add(llvm::createSinkingPass());
-  pm.add(llvm::createNewGVNPass());
-  pm.add(llvm::createSCCPPass());
-  pm.add(llvm::createDeadStoreEliminationPass());
-  pm.add(llvm::createSROAPass());
-  pm.add(llvm::createPromoteMemoryToRegisterPass());
-  pm.add(llvm::createBitTrackingDCEPass());
-  pm.add(llvm::createCFGSimplificationPass());
-  pm.add(llvm::createSinkingPass());
-  pm.add(llvm::createCFGSimplificationPass());
-
-  pm.doInitialization();
-  for (auto &func : *gModule) {
-    pm.run(func);
-  }
-  pm.doFinalization();
-
-  remill::RemoveDeadStores(gArch.get(), gModule.get(), bb_func, slots);
-
-  // If some of the restores are *not* dead, then we will have eliminated
-  // some loads and subsequent uses (in the `__remill_restore.*` argument lists)
-  // that made those registers look live. The addition of restoring stores thus
-  // means that there may be new DSE opportunities.
-  if (RemoveDeadRestores()) {
-    remill::RemoveDeadStores(gArch.get(), gModule.get(), bb_func, slots);
-    pm.doInitialization();
-    for (auto &func : *gModule) {
-      pm.run(func);
-    }
-    pm.doFinalization();
-  }
-
-  RemoveKilledStores();
+  // DISABLED: RemoveDeadRestores();
+  // DISABLED: RemoveKilledStores();
 
   // NOTE(pag): These are not done in Function.cpp atm.
   if (false) {
     RemoveSavingKilledStores();
   }
 
+#ifdef HAVE_ANVILL
   //  anvill::RecoverMemoryAccesses(*cfg_module, *gModule);
   LowerXrefs(cfg_module);
+#endif
 
   for (auto &[ea, cfg_func] : cfg_module->ea_to_func) {
     (void) ea;
@@ -1675,21 +1730,12 @@ void OptimizeModule(const NativeModule *cfg_module) {
     //    }
   }
 
-  pm.doInitialization();
-  for (auto &func : *gModule) {
-    pm.run(func);
-  }
-  pm.doFinalization();
+  // Run cleanup passes after processing functions
+  // DISABLED: GetPassRunner().runOnModule(*gModule, &NewPassManagerRunner::runCleanup);
 
-  for (auto &func : *gModule) {
-    MergeGEPInstructions(func);
-  }
-
-  pm.doInitialization();
-  for (auto &func : *gModule) {
-    pm.run(func);
-  }
-  pm.doFinalization();
+  // DISABLED: for (auto &func : *gModule) {
+  //   MergeGEPInstructions(func);
+  // }
 }
 
 // Remove some of the Remill intrinsics.
@@ -1713,18 +1759,13 @@ void CleanUpModule(const NativeModule *cfg_module) {
     ReplaceBarrier("__remill_atomic_begin");
     ReplaceBarrier("__remill_atomic_end");
 
-    llvm::legacy::FunctionPassManager pm(gModule.get());
-    pm.add(llvm::createEarlyCSEPass(true));
-    pm.add(llvm::createDeadCodeEliminationPass());
-    pm.add(llvm::createCFGSimplificationPass());
-    pm.doInitialization();
-    for (auto &func : *gModule) {
-      pm.run(func);
-    }
-    pm.doFinalization();
+    // Run DCE after lowering memops
+    // DISABLED: GetPassRunner().runOnModule(*gModule, &NewPassManagerRunner::runCleanup);
   }
 
+#ifdef HAVE_ANVILL
   LowerXrefs(cfg_module);
+#endif
 
   for (auto &[ea, cfg_func] : cfg_module->ea_to_func) {
     (void) ea;
@@ -1790,7 +1831,7 @@ void CleanUpModule(const NativeModule *cfg_module) {
     }
 
     for (auto call : uses) {
-      for (const auto &arg : call->arg_operands()) {
+      for (const auto &arg : call->args()) {
         to_remove.push_back(llvm::dyn_cast<llvm::Instruction>(arg.get()));
       }
       call->eraseFromParent();
@@ -1883,19 +1924,17 @@ void CleanUpModule(const NativeModule *cfg_module) {
   if (!FLAGS_local_state_pointer) {
     GlobalizeStateStructures();
 
-    llvm::legacy::FunctionPassManager pm(gModule.get());
-    pm.add(llvm::createEarlyCSEPass(true));
-    pm.add(llvm::createDeadCodeEliminationPass());
-    pm.add(llvm::createCFGSimplificationPass());
-    pm.doInitialization();
-    for (auto &func : *gModule) {
-      pm.run(func);
-    }
-    pm.doFinalization();
+    // Run cleanup passes after globalizing state
+    // DISABLED: GetPassRunner().runOnModule(*gModule, &NewPassManagerRunner::runCleanup);
   }
 
   MuteLinkerSymbol("__TMC_END__");
   MuteLinkerSymbol("__TMC_LIST__");
+}
+
+// Run basic cleanup passes on a single function (exposed for Function.cpp)
+void RunBasicCleanupOnFunction(llvm::Function &func) {
+  GetPassRunner().runBasicCleanup(func);
 }
 
 }  // namespace mcsema

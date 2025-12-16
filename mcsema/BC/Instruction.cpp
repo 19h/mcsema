@@ -128,7 +128,7 @@ llvm::Value *InstructionLifter::LiftImmediateOperand(remill::Instruction &inst,
   if (imm_ref && !imm_ref_used) {
     imm_ref_used = true;
 
-    llvm::DataLayout data_layout(gModule.get());
+    const llvm::DataLayout &data_layout = gModule->getDataLayout();
     auto arg_size = data_layout.getTypeSizeInBits(arg_type);
 
     CHECK(arg_size <= gArch->address_size)

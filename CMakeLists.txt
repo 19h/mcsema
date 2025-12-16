@@ -13,16 +13,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
-# Find remill first because its config has useful dependency-finding info that
-# needs to be found before the CMake `project` declaration
-find_package(remill COMPONENTS VCPKG_DEPS QUIET)
-
-include(cmake/vcpkg_helper.cmake)
+cmake_minimum_required(VERSION 3.14)
 
 project(mcsema C CXX ASM)
 
 include(GNUInstallDirs)
-cmake_minimum_required(VERSION 3.14)
+
+# Find remill - moved after project() declaration
+find_package(remill COMPONENTS VCPKG_DEPS QUIET)
 
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/settings.cmake")
@@ -139,6 +137,8 @@ add_custom_command(
 # this is needed for the #include directives with absolutes paths to work correctly; it must
 # also be set to PUBLIC since mcsema-lift includes some files directly
 list(APPEND PROJECT_INCLUDEDIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR})
+# Add compat headers for older remill API
+list(APPEND PROJECT_INCLUDEDIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/compat)
 
 add_dependencies(${MCSEMA_LIFT}
   protobuf_python_module_ida)
@@ -147,9 +147,19 @@ add_dependencies(${MCSEMA_LIFT}
 # libraries
 #
 
-# anvill
-find_package(anvill CONFIG REQUIRED)
-list(APPEND PROJECT_LIBRARIES anvill)
+# anvill - optional dependency
+# NOTE: anvill API has changed significantly in newer versions.
+# The new API removes anvill::Program class and changes many function signatures.
+# Disabling anvill support for now until mcsema is fully ported to new API.
+# This means --explicit_args mode won't work.
+option(MCSEMA_ENABLE_ANVILL "Enable anvill support (requires compatible anvill version)" OFF)
+if(MCSEMA_ENABLE_ANVILL)
+  find_package(anvill CONFIG QUIET)
+  if(anvill_FOUND)
+    list(APPEND PROJECT_LIBRARIES anvill)
+    add_definitions(-DHAVE_ANVILL)
+  endif()
+endif()
 
 # mcsema-disass
 

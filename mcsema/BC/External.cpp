@@ -17,7 +17,9 @@
 
 #include "mcsema/BC/External.h"
 
+#ifdef HAVE_ANVILL
 #include <anvill/Decl.h>
+#endif
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wsign-conversion"
@@ -52,12 +54,14 @@ namespace mcsema {
 llvm::Constant *NativeExternalFunction::Pointer(void) const {
   const auto prev_function = function;
   function = gModule->getFunction(name);
+#ifdef HAVE_ANVILL
   if (!function && decl) {
     function = decl->DeclareInModule(name, *gModule);
     if (!prev_function) {
       module->AddNameToAddress(name, ea);
     }
   }
+#endif
 
   if (function) {
 
@@ -86,7 +90,9 @@ llvm::Constant *NativeExternalFunction::Pointer(void) const {
     CHECK(is_external);
     std::vector<llvm::Type *> param_types(num_args, gWordType);
 
+#ifdef HAVE_ANVILL
     module->AddNameToAddress(name, ea);
+#endif
 
     function = llvm::Function::Create(
         llvm::FunctionType::get(gWordType, param_types, false),
@@ -102,7 +108,7 @@ llvm::Constant *NativeExternalFunction::Pointer(void) const {
     function->removeFnAttr(llvm::Attribute::AlwaysInline);
     function->removeFnAttr(llvm::Attribute::ReadNone);
     function->removeFnAttr(llvm::Attribute::ReadOnly);
-    function->removeFnAttr(llvm::Attribute::ArgMemOnly);
+    // ArgMemOnly was removed in newer LLVM
 
     function->addFnAttr(llvm::Attribute::NoInline);
     function->addFnAttr(llvm::Attribute::NoBuiltin);

@@ -17,7 +17,9 @@
 
 #pragma once
 
-#include <anvill/Program.h>
+#ifdef HAVE_ANVILL
+#include <anvill/Declarations.h>
+#endif
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/CallingConv.h>
@@ -172,7 +174,9 @@ struct NativeFunction : public NativeObject {
 
   bool IsNoReturn(void) const;
 
+#ifdef HAVE_ANVILL
   mutable const anvill::FunctionDecl *decl{nullptr};
+#endif
   mutable llvm::Function *function{nullptr};
   mutable llvm::Function *lifted_function{nullptr};
   mutable llvm::Function *callable_lifted_function{nullptr};
@@ -312,6 +316,9 @@ struct NativeSegment : public NativeObject {
   // Whether or not this segment is read-only.
   bool is_read_only{false};
 
+  // Whether or not this segment is executable.
+  bool is_executable{false};
+
   // The external variable associated with this segment, if any.
   mutable NativeExternalVariable *as_extern_var{nullptr};
 
@@ -319,14 +326,27 @@ struct NativeSegment : public NativeObject {
   // blobs of bytes. The ordering of entries is significant.
   std::map<uint64_t, Entry> entries;
 
+  // Raw segment data from the protobuf (for byte reading without anvill)
+  std::string raw_data;
+
   // Get or lazily create a global variable for this segment.
   //
   // NOTE(pag): Defined in Segment.cpp.
   llvm::Constant *Pointer(void) const override;
   llvm::Constant *Address(void) const override;
+
+  // Read a byte from this segment at the given address.
+  // Returns false if the address is not within this segment.
+  bool ReadByte(uint64_t addr, uint8_t *out_byte) const {
+    if (addr < ea || addr >= ea + size || raw_data.empty()) {
+      return false;
+    }
+    *out_byte = static_cast<uint8_t>(raw_data[addr - ea]);
+    return true;
+  }
 };
 
-struct NativeModule : anvill::Program {
+struct NativeModule {
 
   std::unordered_set<uint64_t> exported_vars;
 
@@ -371,6 +391,36 @@ struct NativeModule : anvill::Program {
   NativeSegment *TryGetSegment(uint64_t ea);
   NativeFunction *TryGetFunction(uint64_t ea);
   NativeVariable *TryGetVariable(uint64_t ea);
+
+  // Read bytes from a segment at the given address.
+  // Returns the number of bytes successfully read.
+  size_t ReadBytes(uint64_t addr, uint8_t *buffer, size_t count) const {
+    // Find the segment containing this address
+    const NativeSegment *seg = TryGetSegment(addr);
+    if (!seg) {
+      return 0;
+    }
+
+    size_t bytes_read = 0;
+    while (bytes_read < count) {
+      uint8_t byte;
+      if (!seg->ReadByte(addr + bytes_read, &byte)) {
+        // Try to find next segment if we're at segment boundary
+        seg = TryGetSegment(addr + bytes_read);
+        if (!seg || !seg->ReadByte(addr + bytes_read, &byte)) {
+          break;
+        }
+      }
+      buffer[bytes_read++] = byte;
+    }
+    return bytes_read;
+  }
+
+  // Check if the given address is executable
+  bool IsExecutable(uint64_t addr) const {
+    const NativeSegment *seg = TryGetSegment(addr);
+    return seg && seg->is_executable;
+  }
 
   // Sets of registers that may be preserved.
   std::vector<NativePreservedRegisters> preserved_regs;

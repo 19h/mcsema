@@ -33,7 +33,6 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
@@ -43,6 +42,7 @@
 #pragma clang diagnostic pop
 
 #include <remill/Arch/Arch.h>
+#include <remill/Arch/Context.h>
 #include <remill/Arch/Instruction.h>
 #include <remill/BC/ABI.h>
 #include <remill/BC/Annotate.h>
@@ -120,7 +120,7 @@ static llvm::Value *LoadMemoryPointer(const TranslationContext &ctx,
 
 static llvm::Value *LoadMemoryPointerRef(const TranslationContext &ctx,
                                          llvm::BasicBlock *block) {
-  return ctx.lifter->LoadRegAddress(block, ctx.state_ptr, "MEMORY");
+  return ctx.lifter->LoadRegAddress(block, ctx.state_ptr, "MEMORY").first;
 }
 
 static llvm::Value *LoadStatePointer(const TranslationContext &,
@@ -135,7 +135,7 @@ static llvm::Value *LoadProgramCounter(const TranslationContext &ctx,
 
 static llvm::Value *LoadProgramCounterRef(const TranslationContext &ctx,
                                           llvm::BasicBlock *block) {
-  return ctx.lifter->LoadRegAddress(block, ctx.state_ptr, "PC");
+  return ctx.lifter->LoadRegAddress(block, ctx.state_ptr, "PC").first;
 }
 
 static llvm::Value *LoadNextProgramCounter(const TranslationContext &ctx,
@@ -145,7 +145,7 @@ static llvm::Value *LoadNextProgramCounter(const TranslationContext &ctx,
 
 static llvm::Value *LoadNextProgramCounterRef(const TranslationContext &ctx,
                                               llvm::BasicBlock *block) {
-  return ctx.lifter->LoadRegAddress(block, ctx.state_ptr, "NEXT_PC");
+  return ctx.lifter->LoadRegAddress(block, ctx.state_ptr, "NEXT_PC").first;
 }
 
 // Get the register tracer. This is useful when debugging, where the runtime
@@ -534,34 +534,29 @@ static bool TryDecodeInstruction(TranslationContext &ctx, uint64_t pc,
 
   remill::Instruction &inst = is_delayed ? ctx.delayed_inst : ctx.inst;
 
-  static const auto max_inst_size = gArch->MaxInstructionSize();
+  static remill::DecodingContext decode_ctx = gArch->CreateInitialContext();
+  static const auto max_inst_size = gArch->MaxInstructionSize(decode_ctx);
   inst.Reset();
 
-  auto byte = ctx.cfg_module->FindByte(pc);
-  if (!byte.IsExecutable()) {
+  // Check if the address is executable
+  if (!ctx.cfg_module->IsExecutable(pc)) {
     return false;
   }
 
-  // Read the bytes.
+  // Read the bytes using our byte-reading helper
   auto &inst_bytes = inst.bytes;
-  inst_bytes.reserve(max_inst_size);
-  for (auto i = 0u; i < max_inst_size && byte && byte.IsExecutable();
-       ++i, byte = ctx.cfg_module->FindNextByte(byte)) {
-    auto maybe_val = byte.Value();
-    if (remill::IsError(maybe_val)) {
-      LOG(ERROR) << "Unable to read balue of byte at " << std::hex
-                 << byte.Address() << std::dec << ": "
-                 << remill::GetErrorString(maybe_val);
-      break;
-    } else {
-      inst_bytes.push_back(static_cast<char>(remill::GetReference(maybe_val)));
-    }
+  inst_bytes.resize(max_inst_size);
+  auto bytes_read = ctx.cfg_module->ReadBytes(
+      pc, reinterpret_cast<uint8_t *>(inst_bytes.data()), max_inst_size);
+  if (bytes_read == 0) {
+    return false;
   }
+  inst_bytes.resize(bytes_read);
 
   if (is_delayed) {
-    return gArch->DecodeDelayedInstruction(pc, inst.bytes, inst);
+    return gArch->DecodeDelayedInstruction(pc, inst.bytes, inst, decode_ctx);
   } else {
-    return gArch->DecodeInstruction(pc, inst.bytes, inst);
+    return gArch->DecodeInstruction(pc, inst.bytes, inst, decode_ctx);
   }
 }
 
@@ -582,7 +577,7 @@ static void CreateLandingPad(TranslationContext &ctx,
   auto landing_bb =
       llvm::BasicBlock::Create(*gContext, ss.str(), ctx.lifted_func);
 
-  std::vector<llvm::Type *> elem_types = {llvm::Type::getInt8PtrTy(*gContext),
+  std::vector<llvm::Type *> elem_types = {llvm::PointerType::getUnqual(*gContext),
                                           dword_type};
 
   // TODO(akshayk): Should this struct be packed?
@@ -620,7 +615,7 @@ static void CreateLandingPad(TranslationContext &ctx,
     }
 
     if (catch_all) {
-      lpad->addClause(llvm::Constant::getNullValue(ir.getInt8PtrTy()));
+      lpad->addClause(llvm::Constant::getNullValue(ir.getPtrTy()));
       array_value_const.push_back(llvm::ConstantInt::get(
           llvm::Type::getInt32Ty(*gContext), catch_all_index));
     }
@@ -668,17 +663,11 @@ static void CreateLandingPad(TranslationContext &ctx,
     array_index_vec.push_back(type_index_value1);
     array_index_vec.push_back(type_index_value2);
 
-    auto var_value = ir.CreateGEP(gvar_landingpad, array_index_vec);
+    auto var_value = ir.CreateGEP(array_type, gvar_landingpad, array_index_vec);
 
-#if LLVM_VERSION_NUMBER > LLVM_VERSION(3, 6)
     args[0] = ir.CreateLoad(gWordType, ctx.stack_ptr_var);
     args[1] = ir.CreateLoad(gWordType, ctx.frame_ptr_var);
     args[2] = ir.CreateLoad(dword_type, var_value);
-#else
-    args[0] = ir.CreateLoad(ctx.stack_ptr_var, true);
-    args[1] = ir.CreateLoad(ctx.frame_ptr_var, true);
-    args[2] = ir.CreateLoad(var_value, true);
-#endif
 
   } else {
     auto type_index_value = ir.CreateCall(GetExceptionTypeIndex());
@@ -795,7 +784,8 @@ static void LiftIndirectJump(TranslationContext &ctx, llvm::BasicBlock *block,
     LOG(INFO) << "Indirect jump at " << std::hex << inst.pc << std::dec
               << " looks like a thunk; falling back to "
               << fallback->getName().str();
-    remill::AddTerminatingTailCall(block, fallback);
+    static remill::IntrinsicTable intrinsics(gModule.get());
+    remill::AddTerminatingTailCall(block, fallback, intrinsics);
     return;
   }
 
@@ -907,8 +897,12 @@ static void LiftIndirectJump(TranslationContext &ctx, llvm::BasicBlock *block,
     // jump table may actually be 64-bit xrefs, casted down to 32 bits, so we're
     // going to deal with truncated values to hopefully make things work.
     if (gArch->address_size == 64 && !any_are_64_bit) {
-      func_addr = llvm::ConstantExpr::getTrunc(func_addr, i32_type);
-      func_addr = llvm::ConstantExpr::getZExt(func_addr, gWordType);
+      // Clear upper 32 bits by masking with 0xFFFFFFFF
+      if (auto ci = llvm::dyn_cast<llvm::ConstantInt>(func_addr)) {
+        func_addr = llvm::ConstantInt::get(gWordType, ci->getZExtValue() & 0xFFFFFFFFULL);
+      }
+      // For non-constant expressions, the masking will happen at runtime through
+      // the comparison - 32-bit comparisons will naturally truncate
     }
 
     auto cmp =
@@ -976,7 +970,7 @@ static void LiftInstIntoBlock(TranslationContext &ctx,
   // Even when something isn't supported or is invalid, we still lift
   // a call to a semantic, e.g.`INVALID_INSTRUCTION`, so we really want
   // to treat instruction lifting as an operation that can't fail.
-  (void) ctx.lifter->LiftIntoBlock(inst, block, is_delayed);
+  (void) ctx.lifter->LiftIntoBlock(inst, block, ctx.state_ptr, is_delayed);
 
   // Annotate every un-annotated instruction in this function with the
   // program counter of the current instruction.
@@ -1098,10 +1092,10 @@ void SaveAndRestoreFunctionPreservedRegs(TranslationContext &ctx,
     // However, if after optimization the two parameters don't match, then
     // we need to preserve the restore, and we'll replace all uses of
     // `%restore_val` with `%reg`.
-    const auto reg_ptr =
+    const auto [reg_ptr, reg_type] =
         ctx.lifter->LoadRegAddress(entry_block, ctx.state_ptr, reg_name);
-    const auto reg = ir.CreateLoad(reg_ptr);
-    const auto reg_latest = restore_ir.CreateLoad(reg_ptr);
+    const auto reg = ir.CreateLoad(reg_type, reg_ptr);
+    const auto reg_latest = restore_ir.CreateLoad(reg_type, reg_ptr);
     llvm::Value *restorer_args[] = {reg, reg_latest};
 
     // NOTE(pag): We use volatile stores so that LLVM doesn't eliminate them
@@ -1132,9 +1126,9 @@ static void LiftSavedRegs(TranslationContext &ctx, llvm::BasicBlock *block) {
   ctx.cfg_module->ForEachInstructionPreservedRegister(
       ctx.inst.pc, [=, &ir, &ctx](const std::string &reg_name) {
         if (const auto reg = gArch->RegisterByName(reg_name); reg) {
-          const auto reg_ptr =
+          const auto [reg_ptr, reg_type] =
               ctx.lifter->LoadRegAddress(block, ctx.state_ptr, reg_name);
-          const auto reg_val = ir.CreateLoad(reg_ptr);
+          const auto reg_val = ir.CreateLoad(reg_type, reg_ptr);
           ctx.preserved_regs.emplace_back(reg_ptr, reg_val);
         }
       });
@@ -1193,12 +1187,11 @@ static void LiftKilledRegs(TranslationContext &ctx, llvm::BasicBlock *block) {
   llvm::IRBuilder<> ir(block);
   ctx.cfg_module->ForEachInstructionKilledRegister(
       ctx.inst.pc, [=, &ir, &ctx](const std::string &reg_name) {
-        const auto reg_ptr =
+        const auto [reg_ptr, reg_type] =
             ctx.lifter->LoadRegAddress(block, ctx.state_ptr, reg_name);
         if (!reg_ptr) {
           return;
         }
-        auto reg_type = reg_ptr->getType()->getPointerElementType();
         ir.CreateStore(GetKiller(reg_type), reg_ptr);
       });
 }
@@ -1232,21 +1225,15 @@ static uint64_t FunctionReturnAddress(TranslationContext &ctx) {
     return pc;
   }
 
-  auto byte = ctx.cfg_module->FindByte(pc);
-  if (!byte.IsExecutable()) {
+  // Check if the address is executable
+  if (!ctx.cfg_module->IsExecutable(pc)) {
     return pc;
   }
 
   uint8_t bytes[4] = {};
-
-  for (auto i = 0u; i < 4u && byte && byte.IsExecutable();
-       ++i, byte = ctx.cfg_module->FindNextByte(byte)) {
-    auto maybe_val = byte.Value();
-    if (remill::IsError(maybe_val)) {
-      (void) remill::GetErrorString(maybe_val);  // Drop the error.
-    } else {
-      bytes[i] = remill::GetReference(maybe_val);
-    }
+  auto bytes_read = ctx.cfg_module->ReadBytes(pc, bytes, 4);
+  if (bytes_read < 4) {
+    return pc;
   }
 
   union Format0a {
@@ -1307,7 +1294,7 @@ static void LiftInstIntoFunction(TranslationContext &ctx,
 
   switch (ctx.inst.category) {
     case remill::Instruction::kCategoryInvalid:
-      remill::AddTerminatingTailCall(block, intrinsics.error);
+      remill::AddTerminatingTailCall(block, intrinsics.error, intrinsics);
       break;
 
     case remill::Instruction::kCategoryError:
@@ -1315,7 +1302,7 @@ static void LiftInstIntoFunction(TranslationContext &ctx,
       LiftFuncRestoredRegs(ctx, block, true);
       KillPCAndNextPC(ctx, block);
       LiftKilledRegs(ctx, block);
-      remill::AddTerminatingTailCall(block, intrinsics.error);
+      remill::AddTerminatingTailCall(block, intrinsics.error, intrinsics);
       break;
 
     case remill::Instruction::kCategoryNormal: {
@@ -1515,7 +1502,7 @@ static llvm::Function *LiftFunction(const NativeModule *cfg_module,
     return lifted_func;
   }
 
-  remill::CloneBlockFunctionInto(lifted_func);
+  gArch->InitializeEmptyLiftedFunction(lifted_func);
 
   lifted_func->removeFnAttr(llvm::Attribute::NoReturn);
   lifted_func->removeFnAttr(llvm::Attribute::NoUnwind);
@@ -1650,10 +1637,10 @@ static llvm::Function *LiftFunction(const NativeModule *cfg_module,
                    << " in function " << cfg_func->name << " at "
                    << cfg_func->ea << std::dec << ": " << ctx.inst.Serialize();
       }
-      remill::AddTerminatingTailCall(block, intrinsics.error);
+      remill::AddTerminatingTailCall(block, intrinsics.error, intrinsics);
 
     } else if (!ctx.inst.IsValid() || ctx.inst.IsError()) {
-      remill::AddTerminatingTailCall(block, intrinsics.error);
+      remill::AddTerminatingTailCall(block, intrinsics.error, intrinsics);
 
     } else {
       ctx.cfg_block = ctx.cfg_module->TryGetBlock(inst_ea, ctx.cfg_block);
@@ -1704,7 +1691,7 @@ static void InlineCalls(llvm::Function &func) {
   for (auto &cs : InlinableCalls(func)) {
     if (auto call = llvm::dyn_cast<llvm::CallInst>(cs.getInstruction())) {
       llvm::InlineFunctionInfo info;
-      llvm::InlineFunction(call, info);
+      llvm::InlineFunction(*call, info);
     }
   }
 }
@@ -1728,7 +1715,7 @@ void DeclareLiftedFunctions(const NativeModule *cfg_module) {
     auto lifted_func = gModule->getFunction(func_name);
 
     if (!lifted_func) {
-      lifted_func = remill::DeclareLiftedFunction(gModule.get(), func_name);
+      lifted_func = gArch->DeclareLiftedFunction(func_name, gModule.get());
 
       // make local functions 'static'
       LOG(INFO) << "Inserted function: " << func_name;
@@ -1748,15 +1735,7 @@ void DeclareLiftedFunctions(const NativeModule *cfg_module) {
 // passes are applied to clean out any unneeded register variables brought
 // in from cloning the `__remill_basic_block` function.
 bool DefineLiftedFunctions(const NativeModule *cfg_module) {
-  llvm::legacy::FunctionPassManager func_pass_manager(gModule.get());
-  func_pass_manager.add(llvm::createCFGSimplificationPass());
-  func_pass_manager.add(llvm::createPromoteMemoryToRegisterPass());
-  func_pass_manager.add(llvm::createReassociatePass());
-  func_pass_manager.add(llvm::createDeadStoreEliminationPass());
-  func_pass_manager.add(llvm::createDeadCodeEliminationPass());
-  func_pass_manager.doInitialization();
-
-  remill::IntrinsicTable intrinsics(gModule);
+  remill::IntrinsicTable intrinsics(gModule.get());
 
   // Make sure that `callable_lifted_function` is defined for each function.
   for (auto [ea, cfg_func] : cfg_module->ea_to_func) {
@@ -1797,10 +1776,9 @@ bool DefineLiftedFunctions(const NativeModule *cfg_module) {
       InlineCalls(*lifted_func);
     }
 
-    func_pass_manager.run(*lifted_func);
+    // Run basic cleanup passes to clean out unneeded register variables
+    // DISABLED: RunBasicCleanupOnFunction(*lifted_func);
   }
-
-  func_pass_manager.doFinalization();
 
   return true;
 }

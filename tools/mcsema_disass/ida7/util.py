@@ -25,9 +25,35 @@ import ida_bytes
 import ida_funcs
 import sys
 
+# IDA version compatibility layer
+# IDA 9.x removed get_inf_structure() and uses accessor functions instead
+IDA_VERSION = idaapi.IDA_SDK_VERSION if hasattr(idaapi, 'IDA_SDK_VERSION') else 700
+
+if IDA_VERSION >= 900:
+  import ida_ida
+
+  class _InfStructCompat:
+    """Compatibility shim for IDA 9.x that provides the old get_inf_structure() interface."""
+    @property
+    def procName(self):
+      return ida_ida.inf_get_procname()
+
+    @property
+    def filetype(self):
+      return ida_ida.inf_get_filetype()
+
+    def is_64bit(self):
+      return ida_ida.inf_is_64bit()
+
+    def is_32bit(self):
+      return ida_ida.inf_is_32bit()
+
+  _INFO = _InfStructCompat()
+else:
+  _INFO = idaapi.get_inf_structure()
+
 _DEBUG_FILE = None
 _DEBUG_PREFIX = ""
-_INFO = idaapi.get_inf_structure()
 
 # Map of the external functions names which does not return to a tuple containing information
 # like the number of agruments and calling convention of the function.

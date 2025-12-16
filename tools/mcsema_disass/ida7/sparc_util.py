@@ -20,6 +20,27 @@ import idc
 
 import util
 
+# IDA version compatibility layer
+# IDA 9.x removed get_inf_structure() and uses accessor functions instead
+IDA_VERSION = idaapi.IDA_SDK_VERSION if hasattr(idaapi, 'IDA_SDK_VERSION') else 700
+
+if IDA_VERSION >= 900:
+  import ida_ida
+
+  class _InfStructCompat:
+    """Compatibility shim for IDA 9.x that provides the old get_inf_structure() interface."""
+    def is_64bit(self):
+      return ida_ida.inf_is_64bit()
+
+    def is_32bit(self):
+      return ida_ida.inf_is_32bit()
+
+  def _get_inf_structure():
+    return _InfStructCompat()
+else:
+  def _get_inf_structure():
+    return idaapi.get_inf_structure()
+
 # Maps instruction EAs to a pair of decoded inst, and the bytes of the inst.
 PREFIX_ITYPES = tuple()
 
@@ -171,7 +192,7 @@ OPND_REG_NAME = {
 }
 
 def get_native_size():
-  info = idaapi.get_inf_structure()
+  info = _get_inf_structure()
   if info.is_64bit():
     return 8
   elif info.is_32bit():
@@ -1485,7 +1506,7 @@ def recover_preserved_regs(M, F, inst, xrefs, preserved_reg_sets):
 
   return ""
 
-if idaapi.get_inf_structure().is_64bit():
+if _get_inf_structure().is_64bit():
   def return_values():
     return {
       "register": "o0",
@@ -1505,7 +1526,7 @@ if idaapi.get_inf_structure().is_64bit():
       "type": "L"
     }
 
-elif idaapi.get_inf_structure().is_32bit():
+elif _get_inf_structure().is_32bit():
   def return_values():
     return {
       "register": "o0",

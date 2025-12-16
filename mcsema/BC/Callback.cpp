@@ -35,8 +35,10 @@
 #include <llvm/IR/Type.h>
 #pragma clang diagnostic pop
 
-#include <anvill/Decl.h>
-#include <anvill/Lift.h>
+#ifdef HAVE_ANVILL
+#include <anvill/Declarations.h>
+#include <anvill/Utils.h>
+#endif
 #include <remill/Arch/Arch.h>
 #include <remill/Arch/Name.h>
 #include <remill/BC/ABI.h>
@@ -300,15 +302,17 @@ static llvm::Constant *InitialStackPointerValue(void) {
 
     // SysV ABI requires that `esp + 4` is 16-byte aligned.
     if (gArch->IsX86()) {
-      ival = llvm::ConstantExpr::getAnd(
-          ival, llvm::ConstantInt::get(gWordType, ~15u));
+      ival = llvm::ConstantExpr::get(
+          llvm::Instruction::And, ival,
+          llvm::ConstantInt::get(gWordType, ~15u));
       ival = llvm::ConstantExpr::getSub(ival,
                                         llvm::ConstantInt::get(gWordType, 4u));
 
     // `rsp` is 16-byte aligned on entry to a function.
     } else if (gArch->IsAMD64()) {
-      ival = llvm::ConstantExpr::getAnd(
-          ival, llvm::ConstantInt::get(gWordType, ~15ull));
+      ival = llvm::ConstantExpr::get(
+          llvm::Instruction::And, ival,
+          llvm::ConstantInt::get(gWordType, ~15ull));
     }
   }
 
@@ -456,7 +460,7 @@ static llvm::Function *CreateVerifyRegState(void) {
   auto new_func =
       gModule->getOrInsertFunction("__mcsema_init_reg_state", func_type);
   auto func =
-      llvm::dyn_cast<llvm::Function>(new_func IF_LLVM_GTE_900(.getCallee()));
+      llvm::dyn_cast<llvm::Function>(new_func.getCallee());
 
   CHECK(func != nullptr)
       << "Could not get or create function '__mcsema_init_reg_state'";
@@ -473,7 +477,8 @@ static llvm::Function *CreateVerifyRegState(void) {
   // byte offset in state structure
   //  auto byte_ty = llvm::Type::getInt8PtrTy(*gContext);
   unsigned ptr_size = static_cast<unsigned>(gArch->address_size);
-  auto reg_ptr_ty = llvm::PointerType::getIntNPtrTy(*gContext, ptr_size);
+  // With opaque pointers, all pointer types are the same
+  auto reg_ptr_ty = llvm::PointerType::getUnqual(*gContext);
 
   //TODO(lukas): remove after abi_libraries patch gets merged into master
   auto GetConstantInt = [&](unsigned size, uint64_t value) {
@@ -485,7 +490,7 @@ static llvm::Function *CreateVerifyRegState(void) {
   auto rsp = sp_reg->AddressOf(reg_state, entry_block);
   auto casted_rsp = ir.CreateBitCast(rsp, reg_ptr_ty);
   auto rsp_val =
-      ir.CreateLoad(casted_rsp, llvm::Type::getIntNTy(*gContext, ptr_size));
+      ir.CreateLoad(llvm::Type::getIntNTy(*gContext, ptr_size), casted_rsp);
   auto comparison = ir.CreateICmpEQ(rsp_val, GetConstantInt(ptr_size, 0));
   ir.CreateCondBr(comparison, is_null_block, end_block);
 
@@ -535,6 +540,7 @@ static llvm::Function *GetVerifyRegState(void) {
   return func;
 }
 
+#ifdef HAVE_ANVILL
 // Implements a stub for an externally defined function in such a way that
 // the external is explicitly called, and arguments from the modeled CPU
 // state are passed into the external.
@@ -592,14 +598,15 @@ ImplementExplicitArgsEntryPoint(const NativeFunction *cfg_func,
 
   const auto pc = llvm::ConstantInt::get(gWordType, cfg_func->ea);
 
-  static remill::IntrinsicTable intrinsics(gModule);
+  static remill::IntrinsicTable intrinsics(gModule.get());
 
   // Store the function parameters either into the state struct
   // or into memory (likely the stack).
+  anvill::TypeDictionary types(*gContext);
   auto arg_index = 0u;
   for (auto &arg : func->args()) {
     const auto &param_decl = decl.params[arg_index++];
-    mem_ptr = anvill::StoreNativeValue(&arg, param_decl, intrinsics, block,
+    mem_ptr = anvill::StoreNativeValue(&arg, param_decl, types, intrinsics, block,
                                        state_ptr, mem_ptr);
   }
 
@@ -612,7 +619,7 @@ ImplementExplicitArgsEntryPoint(const NativeFunction *cfg_func,
   llvm::Value *ret_val = nullptr;
 
   if (decl.returns.size() == 1) {
-    ret_val = anvill::LoadLiftedValue(decl.returns.front(), intrinsics, block,
+    ret_val = anvill::LoadLiftedValue(decl.returns.front(), types, intrinsics, block,
                                       state_ptr, mem_ptr);
     ir.SetInsertPoint(block);
 
@@ -620,7 +627,7 @@ ImplementExplicitArgsEntryPoint(const NativeFunction *cfg_func,
     ret_val = llvm::UndefValue::get(func->getReturnType());
     auto index = 0u;
     for (auto &ret_decl : decl.returns) {
-      auto partial_ret_val = anvill::LoadLiftedValue(ret_decl, intrinsics,
+      auto partial_ret_val = anvill::LoadLiftedValue(ret_decl, types, intrinsics,
                                                      block, state_ptr, mem_ptr);
       ir.SetInsertPoint(block);
       unsigned indexes[] = {index};
@@ -637,6 +644,7 @@ ImplementExplicitArgsEntryPoint(const NativeFunction *cfg_func,
 
   return func;
 }
+#endif  // HAVE_ANVILL
 
 static llvm::Function *GetOrCreateCallback(const NativeFunction *cfg_func,
                                            const std::string &callback_name) {
@@ -646,6 +654,7 @@ static llvm::Function *GetOrCreateCallback(const NativeFunction *cfg_func,
 
   CHECK_NOTNULL(cfg_func->lifted_function);
 
+#ifdef HAVE_ANVILL
   if (FLAGS_explicit_args) {
     cfg_func->function =
         ImplementExplicitArgsEntryPoint(cfg_func, callback_name);
@@ -653,6 +662,12 @@ static llvm::Function *GetOrCreateCallback(const NativeFunction *cfg_func,
     cfg_func->function =
         ImplementNativeToLiftedCallback(cfg_func, callback_name);
   }
+#else
+  CHECK(!FLAGS_explicit_args)
+      << "--explicit_args requires mcsema to be built with anvill support";
+  cfg_func->function =
+      ImplementNativeToLiftedCallback(cfg_func, callback_name);
+#endif
 
   return cfg_func->function;
 }
@@ -722,7 +737,8 @@ static void ImplementLiftedToNativeCallback(llvm::Function *callback_func,
   // the "real" address of the external is passed in as that third argument
   // because it's likely that whatever was in the CFG makes no sense
   // in the lifted code.
-  auto args = remill::LiftedFunctionArgs(block);
+  static remill::IntrinsicTable intrinsics(gModule.get());
+  auto args = remill::LiftedFunctionArgs(block, intrinsics);
   args[remill::kPCArgNum] =
       llvm::ConstantExpr::getPtrToInt(extern_func, gWordType);
 
@@ -731,6 +747,7 @@ static void ImplementLiftedToNativeCallback(llvm::Function *callback_func,
   ir.CreateRet(handler_call);
 }
 
+#ifdef HAVE_ANVILL
 // Implements a stub for an externally defined function in such a way that
 // the external is explicitly called, and arguments from the modeled CPU
 // state are passed into the external.
@@ -779,13 +796,15 @@ static void ImplementExplicitArgsExitPoint(llvm::Function *callback_func,
 
   callback_func->setLinkage(llvm::GlobalValue::InternalLinkage);
 
-  remill::IntrinsicTable intrinsics(gModule);
+  anvill::TypeDictionary types(*gContext);
+  remill::IntrinsicTable intrinsics(gModule.get());
   const auto new_mem_ptr =
-      decl.CallFromLiftedBlock(extern_func->getName().str(), intrinsics, block,
-                               state_ptr, mem_ptr, true);
+      decl.CallFromLiftedBlock(extern_func, types, intrinsics, block,
+                               state_ptr, mem_ptr);
 
   ir.CreateRet(new_mem_ptr);
 }
+#endif  // HAVE_ANVILL
 
 }  // namespace
 
@@ -800,10 +819,12 @@ llvm::Constant *NativeFunction::Pointer(void) const {
     name = ss.str();
   }
 
+#ifdef HAVE_ANVILL
   module->AddNameToAddress(name, ea);
   if (decl) {
     decl->DeclareInModule(name, *gModule);
   }
+#endif
 
   function = GetOrCreateCallback(this, name);
 
@@ -814,7 +835,7 @@ llvm::Constant *NativeFunction::Pointer(void) const {
   function->removeFnAttr(llvm::Attribute::AlwaysInline);
   function->removeFnAttr(llvm::Attribute::ReadNone);
   function->removeFnAttr(llvm::Attribute::ReadOnly);
-  function->removeFnAttr(llvm::Attribute::ArgMemOnly);
+  // ArgMemOnly was removed in newer LLVM
 
   function->addFnAttr(llvm::Attribute::NoInline);
   function->addFnAttr(llvm::Attribute::NoBuiltin);
@@ -845,14 +866,19 @@ llvm::Function *GetLiftedToNativeExitPoint(const NativeFunction *cfg_func) {
 
   // Pass through the memory and state pointers, and pass the destination
   // (native external function address) as the PC argument.
+#ifdef HAVE_ANVILL
   if (FLAGS_explicit_args) {
     ImplementExplicitArgsExitPoint(callback_func, extern_func);
-
-  // We are going from lifted to native code. We don't need an assembly stub
-  // because `__remill_function_call` already does the right thing.
   } else {
     ImplementLiftedToNativeCallback(callback_func, extern_func);
   }
+#else
+  CHECK(!FLAGS_explicit_args)
+      << "--explicit_args requires mcsema to be built with anvill support";
+  // We are going from lifted to native code. We don't need an assembly stub
+  // because `__remill_function_call` already does the right thing.
+  ImplementLiftedToNativeCallback(callback_func, extern_func);
+#endif
 
   if (cfg_func->lifted_function && !FLAGS_pc_annotation.empty()) {
     legacy::AnnotateInsts(cfg_func->lifted_function, cfg_func->ea);
@@ -873,6 +899,7 @@ llvm::Function *GetLiftedToNativeExitPoint(ExitPointKind kind) {
     }
   }
 
+#ifdef HAVE_ANVILL
   // Using explicit args mode, so get a callback function that casts the
   // program counter into a function pointer and then calls it.
   static llvm::Function *callback_func = nullptr;
@@ -901,7 +928,7 @@ llvm::Function *GetLiftedToNativeExitPoint(ExitPointKind kind) {
   }
 
   const auto &decl = remill::GetReference(maybe_decl);
-  func = decl.DeclareInModule("__mcsema_do_detach_call_value", *gModule, true);
+  func = decl.DeclareInModule("__mcsema_do_detach_call_value", *gModule);
   CHECK_NOTNULL(func);
 
   // Stub that will marshal lifted state into the native state.
@@ -921,10 +948,11 @@ llvm::Function *GetLiftedToNativeExitPoint(ExitPointKind kind) {
   llvm::IRBuilder<> ir(block);
   auto pc_as_func_ptr = ir.CreateIntToPtr(pc, func->getType());
 
-  remill::IntrinsicTable intrinsics(gModule);
+  anvill::TypeDictionary types(*gContext);
+  remill::IntrinsicTable intrinsics(gModule.get());
   const auto new_mem_ptr =
-      decl.CallFromLiftedBlock("__mcsema_do_detach_call_value", intrinsics,
-                               block, state_ptr, mem_ptr, true);
+      decl.CallFromLiftedBlock(func, types, intrinsics,
+                               block, state_ptr, mem_ptr);
 
   func->replaceAllUsesWith(pc_as_func_ptr);
   func->eraseFromParent();
@@ -939,6 +967,10 @@ llvm::Function *GetLiftedToNativeExitPoint(ExitPointKind kind) {
   callback_func->addFnAttr(llvm::Attribute::NoUnwind);
 
   return callback_func;
+#else
+  LOG(FATAL) << "--explicit_args requires mcsema to be built with anvill support";
+  return nullptr;
+#endif
 }
 
 }  // namespace mcsema

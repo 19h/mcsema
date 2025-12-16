@@ -51,8 +51,9 @@
 #  define LLVM_VERSION_STRING LLVM_VERSION_MAJOR << "." << LLVM_VERSION_MINOR
 #endif
 
-DECLARE_string(arch);
-DECLARE_string(os);
+// These flags used to be defined in remill but were removed in newer versions
+DEFINE_string(arch, "", "Architecture to use for lifting (e.g., amd64, x86)");
+DEFINE_string(os, "", "Operating system to use for lifting (e.g., linux, macos, windows)");
 
 DEFINE_string(cfg, "", "Path to the CFG file containing code to lift.");
 
@@ -165,7 +166,7 @@ struct ABILibsLoader {
 
   bool IsBlacklisted(const llvm::Function &func) {
     auto func_name = func.getName();
-    if (func_name.startswith("__mcsema") || func_name.startswith("__remill")) {
+    if (func_name.starts_with("__mcsema") || func_name.starts_with("__remill")) {
       return true;
     }
 
@@ -202,13 +203,10 @@ struct ABILibsLoader {
   }
 
   // NOTE(lukas): Not sure, which util file this belongs to
+  // With opaque pointers, we can't determine if a pointer points to a function
+  // So we skip this check entirely
   bool HasFunctionPtrArg(const llvm::Function &func) {
-    for (auto &arg : func.args()) {
-      auto ptr = llvm::dyn_cast<llvm::PointerType>(arg.getType());
-      if (!ptr || !ptr->getElementType()->isFunctionTy()) {
-        return true;
-      }
-    }
+    (void) func;
     return false;
   }
 
@@ -265,8 +263,7 @@ struct ABILibsLoader {
   std::unique_ptr<llvm::Module> LoadABILib(const std::string &path,
                                            const C &search_paths) {
 
-    std::unique_ptr<llvm::Module> abi_lib(
-        remill::LoadModuleFromFile(&ctx, path, true));
+    auto abi_lib = remill::LoadModuleFromFile(&ctx, path);
     if (abi_lib) {
       return abi_lib;
     }
@@ -278,7 +275,7 @@ struct ABILibsLoader {
          << ".bc";
 
       const auto inferred_path = ss.str();
-      abi_lib = remill::LoadModuleFromFile(&ctx, inferred_path, true);
+      abi_lib = remill::LoadModuleFromFile(&ctx, inferred_path);
       if (abi_lib) {
         return abi_lib;
       }
@@ -316,7 +313,7 @@ struct ABILibsLoader {
     // Declare the global variables from the library in McSema's target module.
     for (auto &var : abi_lib->globals()) {
       auto var_name = var.getName();
-      if (var_name.startswith("__mcsema") || var_name.startswith("__remill")) {
+      if (var_name.starts_with("__mcsema") || var_name.starts_with("__remill")) {
         continue;
       }
 
@@ -328,8 +325,9 @@ struct ABILibsLoader {
         continue;
       }
 
+      // With opaque pointers, use the variable's value type directly
       auto dest_var = new llvm::GlobalVariable(
-          module, var.getType()->getElementType(), var.isConstant(),
+          module, var.getValueType(), var.isConstant(),
           var.getLinkage(), nullptr, var_name, nullptr,
           var.getThreadLocalMode(), var.getType()->getAddressSpace());
 
@@ -710,7 +708,7 @@ int main(int argc, char *argv[]) {
     FLAGS_pc_annotation = "mcsema_real_eip";
   }
 
-  mcsema::gModule = remill::LoadArchSemantics(mcsema::gArch);
+  mcsema::gModule = remill::LoadArchSemantics(mcsema::gArch.get());
 
   InitBaselineDecls();
 

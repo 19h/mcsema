@@ -103,7 +103,8 @@ static llvm::StructType *GetSegmentType(const NativeSegment *cfg_seg) {
   ss << cfg_seg->lifted_name << "_type";
   const auto type_name = ss.str();
 
-  auto seg_type = gModule->getTypeByName(type_name);
+  // getTypeByName removed from Module in LLVM 21, use StructType::getTypeByName
+  auto seg_type = llvm::StructType::getTypeByName(*gContext, type_name);
   if (seg_type) {
     return seg_type;
   }
@@ -126,7 +127,7 @@ static llvm::StructType *GetSegmentType(const NativeSegment *cfg_seg) {
     } else if (entry.xref) {
       const auto entry_size = entry.xref->width * 8;
       if (entry_size == gArch->address_size) {
-        entry_types.push_back(llvm::Type::getInt8PtrTy(*gContext, 0));
+        entry_types.push_back(llvm::PointerType::getUnqual(*gContext));
       } else {
         entry_types.push_back(llvm::Type::getIntNTy(
             *gContext, static_cast<unsigned>(entry_size)));
@@ -143,7 +144,7 @@ static llvm::StructType *GetSegmentType(const NativeSegment *cfg_seg) {
       << "Unable to create structure type for segment " << cfg_seg->name
       << " beginning at " << std::hex << cfg_seg->ea;
 
-  llvm::DataLayout data_layout(gModule.get());
+  const llvm::DataLayout &data_layout = gModule->getDataLayout();
   auto seg_size = data_layout.getTypeAllocSize(seg_type);
   CHECK_EQ(seg_size, (cfg_seg->size + cfg_seg->padding))
       << "Size of structure type of segment " << cfg_seg->name << " is "
@@ -181,7 +182,7 @@ static llvm::Function *CreateMcSemaInitFiniImpl(const char *func_name,
   ir.CreateRetVoid();
 
   auto i32_type = llvm::Type::getInt32Ty(*gContext);
-  auto ptr_type = llvm::Type::getInt8PtrTy(*gContext);
+  auto ptr_type = llvm::PointerType::getUnqual(*gContext);
 
   // Type of an entry in the init/fini array.
   std::vector<llvm::Type *> element_types;
@@ -360,26 +361,32 @@ static llvm::Constant *FillDataSegment(const NativeModule *cfg_module,
       if (entry.blob->is_zero) {
         entry_vals.push_back(llvm::ConstantAggregateZero::get(entry_type));
 
-      } else if (auto bytes =
-                     cfg_module->FindBytes(entry.blob->ea, entry.blob->size);
-                 bytes && bytes.Size() == entry.blob->size) {
+      } else {
+        // Use raw_data from the segment for byte data
+        std::string bytes_str;
+        bytes_str.resize(entry.blob->size);
+        auto bytes_read = cfg_module->ReadBytes(
+            entry.blob->ea,
+            reinterpret_cast<uint8_t *>(bytes_str.data()),
+            entry.blob->size);
 
-        const llvm::StringRef str_data(bytes.ToString().data(), bytes.Size());
-        auto data = llvm::ConstantDataArray::getString(*gContext, str_data,
-                                                       false /* AddNull */);
+        if (bytes_read == entry.blob->size) {
+          const llvm::StringRef str_data(bytes_str.data(), entry.blob->size);
+          auto data = llvm::ConstantDataArray::getString(*gContext, str_data,
+                                                         false /* AddNull */);
 
         CHECK(data->getType() == entry_type)
             << "Type mismatch: Got "
             << remill::LLVMThingToString(data->getType()) << " but expected "
             << remill::LLVMThingToString(entry_type);
 
-        entry_vals.push_back(data);
-
-      } else {
-        LOG(ERROR) << "Could not find data backing " << std::hex
-                   << entry.blob->ea << std::dec << " in segment "
-                   << cfg_seg->name;
-        entry_vals.push_back(llvm::ConstantAggregateZero::get(entry_type));
+          entry_vals.push_back(data);
+        } else {
+          LOG(ERROR) << "Could not find data backing " << std::hex
+                     << entry.blob->ea << std::dec << " in segment "
+                     << cfg_seg->name;
+          entry_vals.push_back(llvm::ConstantAggregateZero::get(entry_type));
+        }
       }
 
     // This entry is a cross-reference.
@@ -418,7 +425,7 @@ static llvm::Constant *FillDataSegment(const NativeModule *cfg_module,
           val = llvm::ConstantExpr::getIntToPtr(val, entry_type);
         } else {
           val = llvm::ConstantExpr::getIntToPtr(
-              val, llvm::Type::getInt8PtrTy(*gContext));
+              val, llvm::PointerType::getUnqual(*gContext));
         }
       }
 
@@ -426,8 +433,9 @@ static llvm::Constant *FillDataSegment(const NativeModule *cfg_module,
       CHECK_NOTNULL(val_type);
 
       if (val_type->getAddressSpace()) {
-        val_type = llvm::PointerType::get(val_type->getElementType(), 0);
-        val = llvm::ConstantExpr::getAddrSpaceCast(val, val_type);
+        // With opaque pointers, just use default address space pointer
+        auto new_val_type = llvm::PointerType::getUnqual(*gContext);
+        val = llvm::ConstantExpr::getAddrSpaceCast(val, new_val_type);
       }
 
       if (entry_type->isIntegerTy()) {
@@ -476,7 +484,7 @@ static void FillSegment(const NativeModule *cfg_module,
     return;  // Already initialized, e.g. due to `->Get()`.
   }
 
-  auto seg_type = llvm::dyn_cast<llvm::StructType>(remill::GetValueType(seg));
+  auto seg_type = llvm::dyn_cast<llvm::StructType>(seg->getValueType());
 
   // This might be null if there are two lifted variables with same name and
   // one of them is exported and the exported variable is having xrefs or
@@ -503,12 +511,17 @@ llvm::Constant *NativeVariable::Pointer(void) const {
   auto ret = LiftXrefInData(segment, ea, false /* cast_to_int */);
   if (!FLAGS_disable_aliases && is_exported) {
     auto ptr_type = llvm::dyn_cast<llvm::PointerType>(ret->getType());
+    // With opaque pointers, use i8 as element type for alias
+    auto i8_ty = llvm::Type::getInt8Ty(*gContext);
     auto alias = llvm::GlobalAlias::create(
-        ptr_type->getElementType(), ptr_type->getAddressSpace(),
+        i8_ty, ptr_type->getAddressSpace(),
         llvm::GlobalValue::ExternalLinkage, alias_name, ret, gModule.get());
     ret = alias;
 
+    // AddNameToAddress is an anvill function, skip when not available
+#ifdef HAVE_ANVILL
     module->AddNameToAddress(alias_name, ea);
+#endif
 
     if (cfg_seg->is_thread_local) {
       alias->setThreadLocalMode(llvm::GlobalValue::InitialExecTLSModel);
@@ -540,7 +553,10 @@ llvm::Constant *NativeSegment::Pointer(void) const {
     return lifted_var;
   }
 
+  // AddNameToAddress is an anvill function, skip when not available
+#ifdef HAVE_ANVILL
   module->AddNameToAddress(var_name, ea);
+#endif
 
   if (is_external) {
     LOG(INFO) << "Adding external segment " << name << " at " << std::hex << ea
@@ -597,11 +613,7 @@ llvm::Constant *NativeSegment::Pointer(void) const {
 
   if (ea) {
     if (const auto alignment = 1u << __builtin_ctzl(ea - padding); alignment) {
-#if LLVM_VERSION_NUMBER >= LLVM_VERSION(10, 0)
       lifted_var->setAlignment(llvm::MaybeAlign(alignment));
-#else
-      lifted_var->setAlignment(alignment);
-#endif
     }
   }
 
@@ -638,7 +650,7 @@ llvm::Function *GetOrCreateMcSemaInitializer(void) {
 
   llvm::IRBuilder<> ir(entry);
 
-  auto guard = ir.CreateLoad(check_var, true);
+  auto guard = ir.CreateLoad(bool_type, check_var, true);
   ir.CreateCondBr(guard, already_done, lazy_xref);
 
   ir.SetInsertPoint(already_done);

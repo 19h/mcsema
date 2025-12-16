@@ -86,8 +86,8 @@ llvm::Constant *LiftXrefInData(const NativeSegment *cfg_seg, uint64_t ea,
     auto seg_var =
         llvm::dyn_cast<llvm::GlobalVariable>(cfg_seg->Get()->Pointer());
 
-    auto seg_type = remill::GetValueType(seg_var);
-    llvm::DataLayout dl(gModule.get());
+    auto seg_type = seg_var->getValueType();
+    const llvm::DataLayout &dl = gModule->getDataLayout();
 
     llvm::SmallVector<llvm::Value *, 8> gep_index_list;
     auto i32_type = llvm::Type::getInt32Ty(*gContext);
@@ -110,8 +110,10 @@ llvm::Constant *LiftXrefInData(const NativeSegment *cfg_seg, uint64_t ea,
 
     if (!FLAGS_disable_aliases && !cfg_seg->is_external) {
       auto ptr_type = llvm::dyn_cast<llvm::PointerType>(ptr->getType());
+      // With opaque pointers, use i8 as element type for alias
+      auto i8_type = llvm::Type::getInt8Ty(*gContext);
       ptr = llvm::GlobalAlias::create(
-          ptr_type->getElementType(), ptr_type->getAddressSpace(),
+          i8_type, ptr_type->getAddressSpace(),
           seg_var->getLinkage(), alias_name, ptr, gModule.get());
     }
   }
@@ -202,7 +204,7 @@ llvm::Value *GetTLSBaseAddress(llvm::IRBuilder<> &ir) {
     if (base) {
       auto tls_base_ptr = ir.CreateIntToPtr(
           base, llvm::PointerType::get(gWordType, addr_space));
-      return ir.CreateLoad(tls_base_ptr);
+      return ir.CreateLoad(gWordType, tls_base_ptr);
     }
 
   // 32-bit x86.
@@ -220,7 +222,7 @@ llvm::Value *GetTLSBaseAddress(llvm::IRBuilder<> &ir) {
     if (base) {
       auto tls_base_ptr = ir.CreateIntToPtr(
           base, llvm::PointerType::get(gWordType, addr_space));
-      return ir.CreateLoad(tls_base_ptr);
+      return ir.CreateLoad(gWordType, tls_base_ptr);
     }
   }
 

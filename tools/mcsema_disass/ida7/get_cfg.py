@@ -28,6 +28,21 @@ import collections
 import itertools
 import pprint
 
+# IDA version compatibility layer
+# IDA 9.x removed get_tinfo2() and some other functions
+IDA_VERSION = idaapi.IDA_SDK_VERSION if hasattr(idaapi, 'IDA_SDK_VERSION') else 700
+
+if IDA_VERSION >= 900:
+  import ida_typeinf
+
+  def _get_tinfo(ea, tinfo):
+    """IDA 9.x compatible way to get type info for an address."""
+    return ida_typeinf.get_tinfo(tinfo, ea)
+else:
+  def _get_tinfo(ea, tinfo):
+    """IDA 7.x/8.x way to get type info for an address."""
+    return idaapi.get_tinfo2(ea, tinfo)
+
 # Bring in utility libraries.
 from util import *
 from table import *
@@ -1298,11 +1313,11 @@ def try_infer_func_for_emap(name, ea):
     return False
 
   type_info = idaapi.tinfo_t()
-  if not idaapi.get_tinfo2(ea, type_info):
+  if not _get_tinfo(ea, type_info):
     if thunk_target_ea != ea:
       ea = thunk_target_ea
       type_info = idaapi.tinfo_t()
-      if not idaapi.get_tinfo2(ea, type_info):
+      if not _get_tinfo(ea, type_info):
         return False
     else:
       return False

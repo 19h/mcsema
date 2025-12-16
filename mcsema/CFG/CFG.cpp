@@ -40,8 +40,6 @@
 #include <CFG.pb.h>
 #pragma clang diagnostic pop
 
-#include <anvill/Decl.h>
-#include <anvill/TypeParser.h>
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl.h>
 #include <remill/Arch/Arch.h>
@@ -266,9 +264,11 @@ llvm::Constant *NativeObject::Address(void) const {
 }
 
 bool NativeFunction::IsNoReturn(void) const {
+#ifdef HAVE_ANVILL
   if (decl && decl->is_noreturn) {
     return true;
   }
+#endif
   if (function && function->hasFnAttribute(llvm::Attribute::NoReturn)) {
     return true;
   }
@@ -290,6 +290,7 @@ static void UpdateVariable(NativeVariable *var, const NativeSegment *seg) {
       << seg->name << " at " << seg->ea << std::dec;
 }
 
+#ifdef HAVE_ANVILL
 bool RecoverValueDecl(const NativeFunction *func, anvill::ValueDecl &decl,
                       const ValueDecl &cfg_decl) {
   auto maybe_type = anvill::ParseType(*gContext, cfg_decl.type());
@@ -433,6 +434,7 @@ void RecoverFunctionDecl(NativeModule *module, NativeFunction *func,
     func->decl = *maybe_func;
   }
 }
+#endif  // HAVE_ANVILL
 
 template <size_t kNumXrefs>
 struct NativeInstructionWithXrefs : public NativeInstruction {
@@ -455,7 +457,7 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
 
   google::protobuf::io::IstreamInputStream pstream(&fstream);
   google::protobuf::io::CodedInputStream cstream(&pstream);
-  cstream.SetTotalBytesLimit(512 * 1024 * 1024, -1);
+  cstream.SetTotalBytesLimit(512 * 1024 * 1024);
   Module cfg;
   CHECK(cfg.ParseFromCodedStream(&cstream))
       << "Unable to read module from CFG file " << file_name;
@@ -486,10 +488,12 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
         }
       }
 
+#ifdef HAVE_ANVILL
       // This re-declaration has a decl.
       if (!found_func->decl && cfg_func->has_decl()) {
         RecoverFunctionDecl(module, found_func, cfg_func->decl());
       }
+#endif
 
       LOG_IF(WARNING, found_func->name != cfg_func->name())
           << "Two or more names for function at " << std::hex << found_func->ea
@@ -522,9 +526,10 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
                 << func->lifted_name;
     }
 
-    module->AddNameToAddress(func->name, func->ea);
-
     auto ll_func = gModule->getFunction(func->name);
+
+#ifdef HAVE_ANVILL
+    module->AddNameToAddress(func->name, func->ea);
 
     // Extract the function decl.
     if (!func->decl && cfg_func->has_decl()) {
@@ -558,6 +563,14 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
         }
       }
     }
+#else
+    // Without anvill, just check for linkage
+    if (ll_func) {
+      if (ll_func->hasPrivateLinkage() || ll_func->hasInternalLinkage()) {
+        func->is_exported = false;
+      }
+    }
+#endif
   }
 
   const bool is_windows = remill::kOSWindows == gArch->os_name;
@@ -611,8 +624,6 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
     func->num_args = 0;
     func->cc = gArch->DefaultCallingConv();
 
-    module->AddNameToAddress(func->name, func->ea);
-
     // NOTE(pag): We don't store this in `func->function` as it may get
     //            optimized out, and so we just want to recall enough info
     //            about the function.
@@ -621,12 +632,15 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
     LOG(INFO) << "Found external function " << func->name << " at " << std::hex
               << func->ea << std::dec;
 
+    llvm::CallingConv::ID ll_func_cc = llvm::CallingConv::C;
+
+#ifdef HAVE_ANVILL
+    module->AddNameToAddress(func->name, func->ea);
+
     // Extract the function decl. This might declare the extern in the module.
     if (cfg_extern_func->has_decl()) {
       RecoverFunctionDecl(module, func, cfg_extern_func->decl(), ll_func);
     }
-
-    llvm::CallingConv::ID ll_func_cc = llvm::CallingConv::C;
 
     if (ll_func) {
       func->num_args = static_cast<unsigned>(ll_func->arg_size());
@@ -655,6 +669,14 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
     } else if (cfg_extern_func->has_argument_count()) {
       func->num_args = static_cast<unsigned>(cfg_extern_func->argument_count());
     }
+#else
+    if (ll_func) {
+      func->num_args = static_cast<unsigned>(ll_func->arg_size());
+      ll_func_cc = ll_func->getCallingConv();
+    } else if (cfg_extern_func->has_argument_count()) {
+      func->num_args = static_cast<unsigned>(cfg_extern_func->argument_count());
+    }
+#endif
 
     // Most calling convention stuff is actually only meaningful for 32-bit,
     // x86 code. McSema was originally designed for 32-bit X86, so there needed
@@ -970,16 +992,26 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
     entry.ea = seg_end_ea;
     entry.next_ea = seg_end_ea;
 
+    // Store the segment data for use in blob processing below
+    const uint8_t *seg_data_begin = reinterpret_cast<const uint8_t *>(cfg_segment.data().data());
+    uint64_t seg_data_address = ea;
+
+    // Store raw segment data for byte reading without anvill
+    segment->raw_data = cfg_segment.data();
+    segment->is_executable = true;  // TODO(pag): Get from CFG if available
+
+#ifdef HAVE_ANVILL
     anvill::ByteRange range;
     range.address = ea;
     range.is_writeable = !cfg_segment.read_only();
     range.is_executable = true;  // TODO(pag): Fix this.
-    range.begin = reinterpret_cast<const uint8_t *>(cfg_segment.data().data());
-    range.end = &(range.begin[cfg_segment.data().size()]);
+    range.begin = seg_data_begin;
+    range.end = &(seg_data_begin[cfg_segment.data().size()]);
     if (auto err = module->MapRange(range); remill::IsError(err)) {
       LOG(FATAL) << "Unable to map segment " << segment->name << ": "
                  << remill::GetErrorString(err);
     }
+#endif
 
     for (const auto &xref_entry : segment->entries) {
       const auto &entry = xref_entry.second;
@@ -1020,7 +1052,7 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
           blob->is_zero = true;
 
           for (auto i = blob_ea; i < blob_end_ea; ++i) {
-            if (range.begin[i - range.address]) {
+            if (seg_data_begin[i - seg_data_address]) {
               blob->is_zero = false;
               break;
             }
@@ -1103,6 +1135,7 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
       continue;
     }
 
+#ifdef HAVE_ANVILL
     if (auto func_byte = module->FindByte(func->ea);
         !func_byte.IsExecutable()) {
       LOG(ERROR)
@@ -1110,6 +1143,7 @@ NativeModule *ReadProtoBuf(const std::string &file_name,
           << std::hex << func->ea << std::dec;
       continue;
     }
+#endif
 
     // Extract the eh_frame entries associated with the function
     for (const auto &entry : cfg_func.eh_frame()) {

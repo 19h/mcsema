@@ -17,6 +17,10 @@
 
 #pragma once
 
+namespace llvm {
+class Function;
+}  // namespace llvm
+
 namespace mcsema {
 
 struct NativeModule;
@@ -25,5 +29,8 @@ void OptimizeModule(const NativeModule *cfg_module);
 
 // Remove some of the Remill intrinsics.
 void CleanUpModule(const NativeModule *cfg_module);
+
+// Run basic cleanup passes on a single function (new pass manager)
+void RunBasicCleanupOnFunction(llvm::Function &func);
 
 }  // namespace mcsema

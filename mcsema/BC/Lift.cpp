@@ -129,7 +129,7 @@ static void ExportVariables(const NativeModule *cfg_module) {
 static void DefineGCCStackGuard(void) {
   if (auto stack_guard = gModule->getGlobalVariable("__stack_chk_guard")) {
     stack_guard->setInitializer(
-        llvm::Constant::getNullValue(stack_guard->getType()->getElementType()));
+        llvm::Constant::getNullValue(stack_guard->getValueType()));
     stack_guard->setLinkage(llvm::GlobalValue::ExternalWeakLinkage);
   }
 }
@@ -185,7 +185,7 @@ static void ImplementErrorIntrinsic(const char *name) {
   } else if (abort_func->getFunctionType()->getNumParams() ||
              !abort_func->getFunctionType()->getReturnType()->isVoidTy()) {
     abort_func =
-        llvm::Intrinsic::getDeclaration(gModule.get(), llvm::Intrinsic::trap);
+        llvm::Intrinsic::getOrInsertDeclaration(gModule.get(), llvm::Intrinsic::trap);
   }
 
   func->setLinkage(llvm::GlobalValue::InternalLinkage);

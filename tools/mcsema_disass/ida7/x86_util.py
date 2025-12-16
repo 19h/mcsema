@@ -18,6 +18,27 @@ import idaapi
 import idautils
 import idc
 
+# IDA version compatibility layer
+# IDA 9.x removed get_inf_structure() and uses accessor functions instead
+IDA_VERSION = idaapi.IDA_SDK_VERSION if hasattr(idaapi, 'IDA_SDK_VERSION') else 700
+
+if IDA_VERSION >= 900:
+  import ida_ida
+
+  class _InfStructCompat:
+    """Compatibility shim for IDA 9.x that provides the old get_inf_structure() interface."""
+    def is_64bit(self):
+      return ida_ida.inf_is_64bit()
+
+    def is_32bit(self):
+      return ida_ida.inf_is_32bit()
+
+  def _get_inf_structure():
+    return _InfStructCompat()
+else:
+  def _get_inf_structure():
+    return idaapi.get_inf_structure()
+
 # Maps instruction EAs to a pair of decoded inst, and the bytes of the inst.
 PREFIX_ITYPES = (idaapi.NN_lock, idaapi.NN_rep,
                  idaapi.NN_repe, idaapi.NN_repne)
@@ -175,7 +196,7 @@ def recover_preserved_regs(M, F, inst, xrefs, preserved_reg_sets):
 def recover_deferred_preserved_regs(M):
   return
 
-if idaapi.get_inf_structure().is_64bit():
+if _get_inf_structure().is_64bit():
   def return_values():
     return {
       "register": "RAX",
@@ -198,7 +219,7 @@ if idaapi.get_inf_structure().is_64bit():
       "type": "L"
     }
 
-elif idaapi.get_inf_structure().is_32bit():
+elif _get_inf_structure().is_32bit():
   def return_values():
     return {
       "register": "EAX",
